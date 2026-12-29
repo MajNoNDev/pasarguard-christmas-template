@@ -44,7 +44,7 @@ sudo bash install.sh
 
 ### 1 - Temporary Install
 
-If you already have a custom templates folder (`CUSTOM_TEMPLATES_DIRECTORY`) and/or a custom subscription template path (`SUBSCRIPTION_PAGE_TEMPLATE`) in `.env`, the installer keeps both exactly as they are and installs inside your custom folder at your custom path; it only fills in a default for a setting that is missing. Before changing anything it snapshots your exact `.env` file and your exact current template file (only on the first run, so re-installing never overwrites the original backup), verifies the installed file and `.env` values afterwards, and automatically rolls back to exactly how things were if anything fails. PasarGuard is then restarted (`pasarguard restart`, or docker compose as a fallback). A saved logo image (option 3) and branding (option 4) are re-applied automatically on every install.
+If you already have a custom templates folder (`CUSTOM_TEMPLATES_DIRECTORY`) and/or a custom subscription template path (`SUBSCRIPTION_PAGE_TEMPLATE`) in `.env`, the installer keeps both exactly as they are and installs inside your custom folder at your custom path; it only fills in a default for a setting that is missing. Before changing anything it snapshots your exact `.env` file and your exact current template file (only on the first run, so re-installing never overwrites the original backup), verifies the installed file and `.env` values afterwards, and automatically rolls back to exactly how things were if anything fails. PasarGuard is then restarted with `docker compose up -d --force-recreate` (120 second limit; the template change is saved before the restart, so the script always finishes even if the restart is slow). A saved logo image (option 3) and branding (option 4) are re-applied automatically on every install.
 
 Note: if an admin has their own subscription template (`sub_template`) set in the panel, or `disable_sub_template` is on for them, this template will not apply to that admin's users.
 
@@ -72,6 +72,14 @@ Changes the shield logo next to the brand title at the top of the page. Enter ei
 
 The chosen logo is saved and re-applied automatically whenever you install or update the template with option 1.
 
+### 4 - Set Branding (Name, Subtitle, Color)
+
+Sets the brand title at the top of the page, the subtitle under it (Persian and English) and the primary color. Press Enter to keep the current value, or type `default` to reset it.
+
+The brand name and subtitles may contain the `{username}` variable, which is replaced with each user's subscription name — for example `MajNoN - {username}` shows as `MajNoN - ali123` on that user's page. If no brand name is set, the title shown is the username itself.
+
+The chosen branding is saved and re-applied automatically whenever you install or update the template with option 1.
+
 ### 0 - Exit
 
 Closes the installer without making any changes.
@@ -86,6 +94,7 @@ sudo bash install.sh logo         # Set Logo Image (Link or File Path)
 sudo bash install.sh logo https://example.com/logo.png   # Set logo from a direct link
 sudo bash install.sh logo /root/logo.png                 # Set logo from a local file
 sudo bash install.sh logo default                        # Restore the default shield logo
+sudo bash install.sh branding                            # Set Branding (Name, Subtitle, Color)
 bash install.sh --dry-run         # Preview only - change nothing
 bash install.sh --help            # Show usage help
 ```
