@@ -3,6 +3,8 @@ set -u
 
 DRY_RUN="${MAJNONDEV_DRY_RUN:-0}"
 NO_RESTART="${MAJNONDEV_NO_RESTART:-0}"
+RESTART_TIMEOUT="${MAJNONDEV_RESTART_TIMEOUT:-120}"
+case "$RESTART_TIMEOUT" in ''|*[!0-9]*) RESTART_TIMEOUT=120 ;; esac
 PASARGUARD_DIR="${PASARGUARD_DIR:-/opt/pasarguard}"
 ENV_FILE="${ENV_FILE:-$PASARGUARD_DIR/.env}"
 TEMPLATE_DIR_EXPLICIT=0
@@ -338,6 +340,60 @@ installed_template_file() {
   printf '%s' "$RESOLVED_TARGET_FILE"
 }
 
+is_our_template_file() {
+  [ -f "$1" ] || return 1
+  grep -q 'announceOverlay' "$1" 2>/dev/null && return 0
+  grep -q 'MajNonDev' "$1" 2>/dev/null && return 0
+  grep -q 'MajNoN' "$1" 2>/dev/null && return 0
+  return 1
+}
+
+is_default_custom_value() {
+  [ "$1" = "$CUSTOM_TEMPLATES_VALUE" ] || [ "$1" = "${CUSTOM_TEMPLATES_VALUE%/}" ]
+}
+
+is_default_sub_value() {
+  [ "$1" = "$TEMPLATE_VALUE" ]
+}
+
+snapshot_no_previous() {
+  local target="$1" custom_value="$2" sub_value="$3"
+  [ -f "$ORIGINAL_DIR/manifest" ] && return 0
+  local tmpdir="$BACKUP_DIR/.original.tmp.$$" env_existed=0
+  rm -rf "$tmpdir"
+  mkdir -p "$tmpdir" || return 1
+  if [ -e "$ENV_FILE" ] || [ -L "$ENV_FILE" ]; then
+    env_existed=1
+    cp -aL "$ENV_FILE" "$tmpdir/env.snapshot" || { rm -rf "$tmpdir"; return 1; }
+    (
+      ENV_FILE="$tmpdir/env.snapshot"
+      v="$(get_env_value CUSTOM_TEMPLATES_DIRECTORY)"
+      if is_default_custom_value "$v"; then remove_env_key CUSTOM_TEMPLATES_DIRECTORY; fi
+      v="$(get_env_value SUBSCRIPTION_PAGE_TEMPLATE)"
+      if is_default_sub_value "$v"; then remove_env_key SUBSCRIPTION_PAGE_TEMPLATE; fi
+    ) || { rm -rf "$tmpdir"; return 1; }
+  fi
+  {
+    printf 'version=2\n'
+    printf 'target_b64=%s\n' "$(b64_of "$target")"
+    printf 'env_file_b64=%s\n' "$(b64_of "$ENV_FILE")"
+    printf 'env_existed=%s\n' "$env_existed"
+    printf 'template_existed=0\n'
+    printf 'parent_existed=1\n'
+    printf 'prune_stop_b64=%s\n' "$(b64_of "$(dirname "$target")")"
+    printf 'custom_value_b64=%s\n' "$(b64_of "$custom_value")"
+    printf 'sub_value_b64=%s\n' "$(b64_of "$sub_value")"
+    printf 'env_sha256=%s\n' "$(file_sha256 "$tmpdir/env.snapshot")"
+    printf 'template_sha256=\n'
+  } > "$tmpdir/manifest" || { rm -rf "$tmpdir"; return 1; }
+  if [ -f "$ORIGINAL_DIR/manifest" ]; then
+    rm -rf "$tmpdir"
+    return 0
+  fi
+  rm -rf "$ORIGINAL_DIR"
+  mv "$tmpdir" "$ORIGINAL_DIR"
+}
+
 warn_admin_override() {
   if [ -f "$ENV_FILE" ] && grep -qiE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*(SUB_TEMPLATE|DISABLE_SUB)[A-Z0-9_]*[[:space:]]*=' "$ENV_FILE" 2>/dev/null; then
     warn 'A sub_template / disable_sub_template setting was found in .env; it may override this template.'
@@ -345,25 +401,48 @@ warn_admin_override() {
   warn 'Note: if an admin has their own subscription template (sub_template) set in the panel, or disable_sub_template is on for them, this template will not apply to that admin'\''s users. Check the admin settings in the panel if the page does not change.'
 }
 
-restart_panel() {
-  if [ "$DRY_RUN" = "1" ]; then dry 'Would restart PasarGuard'; return 0; fi
-  if [ "$NO_RESTART" = "1" ]; then warn 'Restart skipped (MAJNONDEV_NO_RESTART=1); restart the panel yourself.'; return 0; fi
-  if command -v pasarguard >/dev/null 2>&1; then
-    say 'Restarting PasarGuard (pasarguard restart) ...'
-    if pasarguard restart; then ok 'PasarGuard restarted.'; return 0; fi
-    warn 'pasarguard restart failed; trying docker compose ...'
+run_timed() {
+  local limit="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$limit" "$@"
+  else
+    "$@"
   fi
-  local f
+}
+
+restart_panel() {
+  if [ "$DRY_RUN" = "1" ]; then dry "Would restart PasarGuard with docker compose up -d --force-recreate (${RESTART_TIMEOUT} second limit)"; return 0; fi
+  if [ "$NO_RESTART" = "1" ]; then warn 'Restart skipped (MAJNONDEV_NO_RESTART=1); restart the panel yourself.'; return 0; fi
+  local f rc
   for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
     if [ -f "$PASARGUARD_DIR/$f" ]; then
       if docker compose version >/dev/null 2>&1; then
-        say 'Restarting PasarGuard with docker compose ...'
-        (cd "$PASARGUARD_DIR" && docker compose up -d --force-recreate) && { ok 'PasarGuard restarted.'; return 0; }
+        say "Restarting PasarGuard with docker compose (up to ${RESTART_TIMEOUT} seconds) ..."
+        (cd "$PASARGUARD_DIR" && run_timed "$RESTART_TIMEOUT" docker compose up -d --force-recreate)
+        rc=$?
+        if [ "$rc" = "0" ]; then ok 'PasarGuard restarted.'; return 0; fi
+        if [ "$rc" = "124" ]; then
+          warn "The restart is taking longer than ${RESTART_TIMEOUT} seconds, so this script finishes now. Your template change is already saved; wait a minute and check the panel. If it still shows the old page, run:"
+        else
+          warn 'Automatic restart failed; your template change is already saved. Run this yourself:'
+        fi
+        say "  cd $PASARGUARD_DIR && docker compose up -d --force-recreate"
+        return 0
       elif command -v docker-compose >/dev/null 2>&1; then
-        say 'Restarting PasarGuard with docker-compose ...'
-        (cd "$PASARGUARD_DIR" && docker-compose up -d --force-recreate) && { ok 'PasarGuard restarted.'; return 0; }
+        say "Restarting PasarGuard with docker-compose (up to ${RESTART_TIMEOUT} seconds) ..."
+        (cd "$PASARGUARD_DIR" && run_timed "$RESTART_TIMEOUT" docker-compose up -d --force-recreate)
+        rc=$?
+        if [ "$rc" = "0" ]; then ok 'PasarGuard restarted.'; return 0; fi
+        if [ "$rc" = "124" ]; then
+          warn "The restart is taking longer than ${RESTART_TIMEOUT} seconds, so this script finishes now. Your template change is already saved; wait a minute and check the panel. If it still shows the old page, run:"
+        else
+          warn 'Automatic restart failed; your template change is already saved. Run this yourself:'
+        fi
+        say "  cd $PASARGUARD_DIR && docker-compose up -d --force-recreate"
+        return 0
       fi
-      warn 'Automatic restart failed; run this yourself:'
+      warn 'Docker Compose was not found; your template change is already saved. Restart the panel yourself:'
       say "  cd $PASARGUARD_DIR && docker compose up -d --force-recreate"
       return 0
     fi
@@ -371,10 +450,20 @@ restart_panel() {
   if command -v systemctl >/dev/null 2>&1 \
      && systemctl list-unit-files pasarguard.service >/dev/null 2>&1 \
      && systemctl list-unit-files pasarguard.service 2>/dev/null | grep -q '^pasarguard\.service'; then
-    say 'Restarting the pasarguard service ...'
-    systemctl restart pasarguard && { ok 'pasarguard service restarted.'; return 0; }
+    say "Restarting the pasarguard service (up to ${RESTART_TIMEOUT} seconds) ..."
+    run_timed "$RESTART_TIMEOUT" systemctl restart pasarguard
+    rc=$?
+    if [ "$rc" = "0" ]; then ok 'pasarguard service restarted.'; return 0; fi
+    if [ "$rc" = "124" ]; then
+      warn "The restart is taking longer than ${RESTART_TIMEOUT} seconds, so this script finishes now. Your template change is already saved; wait a minute and check the panel."
+    else
+      warn 'Automatic restart failed; your template change is already saved. Restart the panel yourself:'
+      say '  systemctl restart pasarguard'
+    fi
+    return 0
   fi
-  warn 'No restart method found; restart the panel manually so the new template loads.'
+  warn 'No restart method found; your template change is already saved. Restart the panel manually so the new template loads.'
+  return 0
 }
 
 apply_logo_image() {
@@ -17502,13 +17591,20 @@ do_install_locked() {
   say 'Installing the MajNonDev template on PasarGuard (temporary) ...'
   resolve_install_target
   local legacy=0 target custom_value sub_value need_custom need_sub
-  if [ ! -f "$ORIGINAL_DIR/manifest" ] && [ -f "$BACKUP_DIR/installed.flag" ]; then
-    legacy=1
+  if [ ! -f "$ORIGINAL_DIR/manifest" ]; then
+    if [ -f "$BACKUP_DIR/installed.flag" ] \
+       || is_our_template_file "$RESOLVED_TARGET_FILE" \
+       || is_our_template_file "$TEMPLATE_FILE"; then
+      legacy=1
+    fi
   fi
   if [ "$legacy" = "1" ]; then
-    target="$TEMPLATE_FILE"
-    custom_value="$CUSTOM_TEMPLATES_VALUE"
-    sub_value="$TEMPLATE_VALUE"
+    target="$RESOLVED_TARGET_FILE"
+    if [ ! -e "$target" ] && [ -e "$TEMPLATE_FILE" ]; then
+      target="$TEMPLATE_FILE"
+    fi
+    if [ -n "$EXISTING_CUSTOM" ]; then custom_value="$EXISTING_CUSTOM"; else custom_value="$CUSTOM_TEMPLATES_VALUE"; fi
+    if [ -n "$EXISTING_SUB" ]; then sub_value="$EXISTING_SUB"; else sub_value="$TEMPLATE_VALUE"; fi
     need_custom=0; need_sub=0
     [ "$EXISTING_CUSTOM" != "$custom_value" ] && need_custom=1
     [ "$EXISTING_SUB" != "$sub_value" ] && need_sub=1
@@ -17534,7 +17630,7 @@ do_install_locked() {
 
   if [ "$DRY_RUN" = "1" ]; then
     if [ "$legacy" = "1" ]; then
-      dry "Existing MajNonDev install found; its original backup in $BACKUP_DIR would stay untouched"
+      dry "Existing MajNonDev install found but no snapshot of the previous template; would record the panel default as the restore point in $ORIGINAL_DIR (option 2 then removes this template and the default .env lines)"
     elif [ -f "$ORIGINAL_DIR/manifest" ]; then
       dry "Existing MajNonDev install found; the original backup in $ORIGINAL_DIR would stay untouched"
     else
@@ -17596,7 +17692,13 @@ do_install_locked() {
   staged_sha="$(file_sha256 "$stage")"
 
   if [ "$legacy" = "1" ]; then
-    say 'Existing MajNonDev install found; the original backup stays untouched and the template will be updated.'
+    say 'Existing MajNonDev install found, but there is no snapshot of the template before it.'
+    if ! snapshot_no_previous "$target" "$custom_value" "$sub_value"; then
+      rm -f "$stage"
+      err 'Could not record the restore point; nothing was changed.'
+      return 1
+    fi
+    ok 'Restore point recorded: option 2 will remove this template and return to the panel default page.'
   elif [ -f "$ORIGINAL_DIR/manifest" ]; then
     say 'Existing MajNonDev install found; the original backup stays untouched and the template will be updated.'
   else
@@ -17765,7 +17867,20 @@ do_restore_locked() {
     return 0
   fi
 
-  if [ -f "$BACKUP_DIR/installed.flag" ]; then
+  resolve_install_target
+  local our_installed=0 have_prev_backup=0
+  if [ -f "$BACKUP_DIR/installed.flag" ] \
+     || is_our_template_file "$RESOLVED_TARGET_FILE" \
+     || is_our_template_file "$TEMPLATE_FILE"; then
+    our_installed=1
+  fi
+  if [ -f "$BACKUP_DIR/prev-template.exists" ] \
+     || [ -f "$BACKUP_DIR/prev-env.exists" ] \
+     || [ -f "$BACKUP_DIR/prev-custom-env.exists" ]; then
+    have_prev_backup=1
+  fi
+
+  if [ "$our_installed" = "1" ] && [ "$have_prev_backup" = "1" ]; then
     if [ "$DRY_RUN" = "1" ]; then
       dry "Would restore the previous template from the older backup in $BACKUP_DIR (if there was none, $TEMPLATE_FILE would be removed)"
       dry "Would restore the previous CUSTOM_TEMPLATES_DIRECTORY and SUBSCRIPTION_PAGE_TEMPLATE lines in $ENV_FILE"
@@ -17807,6 +17922,65 @@ do_restore_locked() {
     restart_panel
     say ''
     ok 'Done! The previous state has been restored.'
+    return 0
+  fi
+
+  if [ "$our_installed" = "1" ]; then
+    local target="$RESOLVED_TARGET_FILE"
+    if [ ! -e "$target" ] && [ ! -L "$target" ] && { [ -e "$TEMPLATE_FILE" ] || [ -L "$TEMPLATE_FILE" ]; }; then
+      target="$TEMPLATE_FILE"
+    fi
+    local cur_custom cur_sub
+    cur_custom="$(get_env_value CUSTOM_TEMPLATES_DIRECTORY)"
+    cur_sub="$(get_env_value SUBSCRIPTION_PAGE_TEMPLATE)"
+    if [ "$DRY_RUN" = "1" ]; then
+      dry "No snapshot of the previous template was found; would remove the MajNonDev template file: $target"
+      if is_default_custom_value "$cur_custom"; then
+        dry "Would remove CUSTOM_TEMPLATES_DIRECTORY from $ENV_FILE (it has the value this installer sets)"
+      elif [ -n "$cur_custom" ]; then
+        dry "Would keep CUSTOM_TEMPLATES_DIRECTORY=\"$cur_custom\" in $ENV_FILE (not a value this installer sets)"
+      fi
+      if is_default_sub_value "$cur_sub"; then
+        dry "Would remove SUBSCRIPTION_PAGE_TEMPLATE from $ENV_FILE (it has the value this installer sets)"
+      elif [ -n "$cur_sub" ]; then
+        dry "Would keep SUBSCRIPTION_PAGE_TEMPLATE=\"$cur_sub\" in $ENV_FILE (not a value this installer sets)"
+      fi
+      dry 'The panel default subscription page would show again'
+      restart_panel
+      return 0
+    fi
+    warn 'No snapshot of the template before this install was found, so the panel default page will be restored.'
+    local fail=0 removed_custom=0 removed_sub=0
+    rm -f "$target" || fail=1
+    if [ -e "$target" ] || [ -L "$target" ]; then fail=1; fi
+    if [ "$fail" = "0" ] && is_default_custom_value "$cur_custom"; then
+      remove_env_key CUSTOM_TEMPLATES_DIRECTORY && removed_custom=1 || fail=1
+    fi
+    if [ "$fail" = "0" ] && is_default_sub_value "$cur_sub"; then
+      remove_env_key SUBSCRIPTION_PAGE_TEMPLATE && removed_sub=1 || fail=1
+    fi
+    if [ "$fail" != "0" ]; then
+      err 'Restore could not be completed; nothing was marked as uninstalled, so you can try again.'
+      return 1
+    fi
+    rm -f "$BACKUP_DIR/installed.flag" "$BACKUP_DIR/prev-index.html" \
+          "$BACKUP_DIR/prev-template.exists" "$BACKUP_DIR/prev-env-line.txt" \
+          "$BACKUP_DIR/prev-env.exists" "$BACKUP_DIR/prev-custom-env-line.txt" \
+          "$BACKUP_DIR/prev-custom-env.exists"
+    ok "MajNonDev template removed: $target"
+    if [ "$removed_custom" = "1" ]; then
+      ok "Removed CUSTOM_TEMPLATES_DIRECTORY from $ENV_FILE"
+    elif [ -n "$cur_custom" ]; then
+      warn "Kept CUSTOM_TEMPLATES_DIRECTORY=\"$cur_custom\" in $ENV_FILE (not a value this installer sets)"
+    fi
+    if [ "$removed_sub" = "1" ]; then
+      ok "Removed SUBSCRIPTION_PAGE_TEMPLATE from $ENV_FILE"
+    elif [ -n "$cur_sub" ]; then
+      warn "Kept SUBSCRIPTION_PAGE_TEMPLATE=\"$cur_sub\" in $ENV_FILE (not a value this installer sets)"
+    fi
+    restart_panel
+    say ''
+    ok 'Done! The panel default subscription page has been restored.'
     return 0
   fi
 
@@ -18074,6 +18248,8 @@ usage() {
   say 'TEMPLATE_DIR, ENV_FILE, BACKUP_DIR. An existing CUSTOM_TEMPLATES_DIRECTORY'
   say 'and SUBSCRIPTION_PAGE_TEMPLATE in .env are kept and used as-is; option 2'
   say 'restores the exact previous .env and template file (custom or default).'
+  say 'If no snapshot of the previous template exists, option 2 removes this'
+  say 'template and its default .env lines, restoring the panel default page.'
 }
 
 main() {
