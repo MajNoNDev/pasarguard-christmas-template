@@ -4,14 +4,14 @@
 
 تمپلیت صفحه اشتراک با تم کریسمسی برای [پاسارگارد](https://github.com/PasarGuard/panel)، با حالت دارک و لایت و پشتیبانی از زبان فارسی و انگلیسی.
 
-[![پیش‌نمایش](https://img.shields.io/badge/Preview-View_Screenshot-e63950?style=for-the-badge)](preview.png)
+[![پیش‌نمایش](https://img.shields.io/badge/Preview-View_Screenshot-e63950?style=for-the-badge)](preview.svg)
 
 ## پیش‌نمایش
 
-[![پیش‌نمایش](preview.png)](preview.png)
+[![پیش‌نمایش](preview.svg)](preview.svg)
 
 <p align="center">
-  <img src="preview-mobile.png" alt="پیش‌نمایش موبایل" width="300">
+  <img src="preview-mobile.svg" alt="پیش‌نمایش موبایل" width="300">
 </p>
 
 اسکریپت نصب یک فایل تکی و کامل است؛ کل تمپلیت داخل خود `install.sh` قرار دارد و موقع نصب نیازی به دانلود اضافه نیست.

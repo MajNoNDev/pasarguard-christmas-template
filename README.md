@@ -4,14 +4,14 @@
 
 A Christmas-themed subscription page template for [PasarGuard](https://github.com/PasarGuard/panel), with dark/light mode and Persian/English language support.
 
-[![Preview](https://img.shields.io/badge/Preview-View_Screenshot-e63950?style=for-the-badge)](preview.png)
+[![Preview](https://img.shields.io/badge/Preview-View_Screenshot-e63950?style=for-the-badge)](preview.svg)
 
 ## Preview
 
-[![Preview](preview.png)](preview.png)
+[![Preview](preview.svg)](preview.svg)
 
 <p align="center">
-  <img src="preview-mobile.png" alt="Mobile preview" width="300">
+  <img src="preview-mobile.svg" alt="Mobile preview" width="300">
 </p>
 
 The installer is a single self-contained script: the full template is embedded inside `install.sh`, so no extra downloads are needed during installation.
