@@ -36,26 +36,20 @@ sudo bash install.sh
 ```text
 1 - Temporary Install
 2 - Uninstall & Restore Previous
-3 - Set Profile Page Link or Path
-4 - Set Logo Image (Link or File Path)
+3 - Set Logo Image (Link or File Path)
 0 - Exit
 -------------MajNoNDev-------------
 ```
 
 ### 1 - Temporary Install
 
-Backs up your current subscription template and the current `SUBSCRIPTION_PAGE_TEMPLATE` value from `.env` (only on the first run, so re-installing never overwrites the original backup), installs the MajNonDev template, points `SUBSCRIPTION_PAGE_TEMPLATE` at it, and restarts PasarGuard. A saved profile link (option 3) and logo image (option 4) are re-applied automatically on every install.
+Backs up your current subscription template and the current `SUBSCRIPTION_PAGE_TEMPLATE` value from `.env` (only on the first run, so re-installing never overwrites the original backup), installs the MajNonDev template, points `SUBSCRIPTION_PAGE_TEMPLATE` at it, and restarts PasarGuard. A saved logo image (option 3) is re-applied automatically on every install.
 
 ### 2 - Uninstall & Restore Previous
 
 Restores the backed-up template and `.env` value exactly as they were before the first install. If there was no previous template, the MajNonDev template is removed and the panel default page returns. PasarGuard is restarted afterwards.
 
-### 3 - Set Profile Page Link or Path
-
-- Enter a profile page link such as `https://sub.example.com` to show subscription links with that domain.
-- Or enter a template path such as `subscription/index.html` to set `SUBSCRIPTION_PAGE_TEMPLATE` in `.env` to that path.
-
-### 4 - Set Logo Image (Link or File Path)
+### 3 - Set Logo Image (Link or File Path)
 
 Changes the shield logo next to the brand title at the top of the page. Enter either:
 
@@ -85,7 +79,6 @@ Closes the installer without making any changes.
 sudo bash install.sh              # Interactive menu
 sudo bash install.sh install      # Temporary Install
 sudo bash install.sh restore      # Uninstall & Restore Previous
-sudo bash install.sh profile      # Set Profile Page Link or Path
 sudo bash install.sh logo         # Set Logo Image (Link or File Path)
 sudo bash install.sh logo https://example.com/logo.png   # Set logo from a direct link
 sudo bash install.sh logo /root/logo.png                 # Set logo from a local file
