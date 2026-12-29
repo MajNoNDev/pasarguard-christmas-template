@@ -16,8 +16,8 @@ git clone https://github.com/MajNoNDev/pasarguard-christmas-template.git && cd p
 1 - Temporary Install
 2 - Uninstall & Restore Previous
 3 - Set Logo Image (Link or File Path)
-4 - Set Branding (Name, Subtitle, Color)
+4 - Set Branding
 0 - Exit
 ```
 
-In option 4, `{username}` in the brand name or subtitle is replaced with each user's subscription name.
+In option 4, `{username}` in the brand name is replaced with each user's subscription name.
