@@ -8,6 +8,7 @@ ENV_FILE="${ENV_FILE:-$PASARGUARD_DIR/.env}"
 TEMPLATE_DIR="${TEMPLATE_DIR:-/var/lib/pasarguard/templates/subscription}"
 TEMPLATE_FILE="$TEMPLATE_DIR/index.html"
 TEMPLATE_VALUE="subscription/index.html"
+CUSTOM_TEMPLATES_VALUE="/var/lib/pasarguard/templates/"
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/pasarguard/.majnondev-backup}"
 PROFILE_LINK_FILE="$BACKUP_DIR/profile-link.txt"
 LOGO_FILE="$BACKUP_DIR/logo-image.txt"
@@ -16,12 +17,11 @@ PROFILE_TOKEN="__MAJNONDEV_PROFILE_LINK__"
 LOGO_TOKEN="__MAJNONDEV_LOGO_IMAGE__"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-  C_RED=$'\033[1;38;5;196m'; C_ORANGE=$'\033[1;38;5;208m'; C_GOLD=$'\033[1;38;5;220m'
-  C_GREEN=$'\033[1;38;5;46m'; C_TEAL=$'\033[1;38;5;51m'; C_BLUE=$'\033[1;38;5;45m'
+  C_GREEN=$'\033[1;38;5;46m'
   C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_OK=$'\033[1;32m'; C_WARN=$'\033[1;33m'
   C_ERR=$'\033[1;31m'; C_RESET=$'\033[0m'
 else
-  C_RED=''; C_ORANGE=''; C_GOLD=''; C_GREEN=''; C_TEAL=''; C_BLUE=''
+  C_GREEN=''
   C_BOLD=''; C_DIM=''; C_OK=''; C_WARN=''; C_ERR=''; C_RESET=''
 fi
 
@@ -31,14 +31,51 @@ warn() { printf '%s⚠ %s%s\n' "$C_WARN" "$*" "$C_RESET"; }
 err()  { printf '%s✗ %s%s\n' "$C_ERR" "$*" "$C_RESET" >&2; }
 dry()  { printf '%s[dry-run] %s%s\n' "$C_DIM" "$*" "$C_RESET"; }
 
+term_width() {
+  local w="${COLUMNS:-}"
+  case "$w" in
+    ''|*[!0-9]*)
+      if command -v tput >/dev/null 2>&1; then w="$(tput cols 2>/dev/null || printf '80')"; else w=80; fi
+      ;;
+  esac
+  case "$w" in ''|*[!0-9]*) w=80 ;; esac
+  printf '%s' "$w"
+}
+
 banner() {
-  printf '%s%s%s\n' "$C_RED"    '███╗   ███╗ █████╗      ██╗███╗   ██╗ ██████╗ ███╗   ██╗██████╗ ███████╗██╗   ██╗' "$C_RESET"
-  printf '%s%s%s\n' "$C_ORANGE" '████╗ ████║██╔══██╗     ██║████╗  ██║██╔═══██╗████╗  ██║██╔══██╗██╔════╝██║   ██║' "$C_RESET"
-  printf '%s%s%s\n' "$C_GOLD"   '██╔████╔██║███████║     ██║██╔██╗ ██║██║   ██║██╔██╗ ██║██║  ██║█████╗  ██║   ██║' "$C_RESET"
-  printf '%s%s%s\n' "$C_GREEN"  '██║╚██╔╝██║██╔══██║██   ██║██║╚██╗██║██║   ██║██║╚██╗██║██║  ██║██╔══╝  ╚██╗ ██╔╝' "$C_RESET"
-  printf '%s%s%s\n' "$C_TEAL"   '██║ ╚═╝ ██║██║  ██║╚█████╔╝██║ ╚████║╚██████╔╝██║ ╚████║██████╔╝███████╗ ╚████╔╝' "$C_RESET"
-  printf '%s%s%s\n' "$C_BLUE"   '╚═╝     ╚═╝╚═╝  ╚═╝ ╚════╝ ╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═══╝╚═════╝ ╚══════╝  ╚═══╝' "$C_RESET"
-  printf '%s✦ MajNonDev ✦ PasarGuard Subscription Template ✦%s\n' "$C_GOLD" "$C_RESET"
+  local w
+  w="$(term_width)"
+  if [ "$w" -ge 83 ]; then
+    printf '%s%s%s\n' "$C_GREEN" '███╗   ███╗ █████╗      ██╗███╗   ██╗ ██████╗ ███╗   ██╗██████╗ ███████╗██╗   ██╗' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '████╗ ████║██╔══██╗     ██║████╗  ██║██╔═══██╗████╗  ██║██╔══██╗██╔════╝██║   ██║' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '██╔████╔██║███████║     ██║██╔██╗ ██║██║   ██║██╔██╗ ██║██║  ██║█████╗  ██║   ██║' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '██║╚██╔╝██║██╔══██║██   ██║██║╚██╗██║██║   ██║██║╚██╗██║██║  ██║██╔══╝  ╚██╗ ██╔╝' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '██║ ╚═╝ ██║██║  ██║╚█████╔╝██║ ╚████║╚██████╔╝██║ ╚████║██████╔╝███████╗ ╚████╔╝' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '╚═╝     ╚═╝╚═╝  ╚═╝ ╚════╝ ╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═══╝╚═════╝ ╚══════╝  ╚═══╝' "$C_RESET"
+    printf '%s✦ MajNonDev ✦ PasarGuard Subscription Template ✦%s\n' "$C_GREEN" "$C_RESET"
+  elif [ "$w" -ge 54 ]; then
+    printf '%s%s%s\n' "$C_GREEN" '█   █  ███      █ █   █  ███  █   █ ████  █████ █   █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '██ ██ █   █     █ ██  █ █   █ ██  █ █   █ █     █   █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█ █ █ █████     █ █ █ █ █   █ █ █ █ █   █ ████  █   █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█   █ █   █ █   █ █  ██ █   █ █  ██ █   █ █      █ █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█   █ █   █  ███  █   █  ███  █   █ ████  █████   █' "$C_RESET"
+    printf '%s✦ MajNonDev ✦ PasarGuard Template ✦%s\n' "$C_GREEN" "$C_RESET"
+  elif [ "$w" -ge 36 ]; then
+    printf '%s%s%s\n' "$C_GREEN" '█   █  ███      █ █   █  ███  █   █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '██ ██ █   █     █ ██  █ █   █ ██  █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█ █ █ █████     █ █ █ █ █   █ █ █ █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█   █ █   █ █   █ █  ██ █   █ █  ██' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█   █ █   █  ███  █   █  ███  █   █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '████  █████ █   █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█   █ █     █   █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█   █ ████  █   █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '█   █ █      █ █' "$C_RESET"
+    printf '%s%s%s\n' "$C_GREEN" '████  █████   █' "$C_RESET"
+    printf '%s✦ MajNonDev ✦%s\n' "$C_GREEN" "$C_RESET"
+    printf '%sPasarGuard Template%s\n' "$C_GREEN" "$C_RESET"
+  else
+    printf '%sMajNonDev%s\n' "$C_GREEN" "$C_RESET"
+  fi
   say ''
 }
 
@@ -49,7 +86,7 @@ menu() {
   printf '%s3 - Set Profile Page Link or Path%s\n' "$C_BOLD" "$C_RESET"
   printf '%s4 - Set Logo Image (Link or File Path)%s\n' "$C_BOLD" "$C_RESET"
   printf '%s0 - Exit%s\n' "$C_BOLD" "$C_RESET"
-  printf '%s-------------MajNoNDev-------------%s\n' "$C_GOLD" "$C_RESET"
+  printf '%s-------------MajNoNDev-------------%s\n' "$C_GREEN" "$C_RESET"
   printf 'Choose an option (0 = Exit): '
 }
 
@@ -95,13 +132,13 @@ restart_panel() {
     if [ -f "$PASARGUARD_DIR/$f" ]; then
       if docker compose version >/dev/null 2>&1; then
         say 'Restarting PasarGuard with docker compose ...'
-        (cd "$PASARGUARD_DIR" && docker compose restart) && { ok 'PasarGuard restarted.'; return 0; }
+        (cd "$PASARGUARD_DIR" && docker compose up -d --force-recreate) && { ok 'PasarGuard restarted.'; return 0; }
       elif command -v docker-compose >/dev/null 2>&1; then
         say 'Restarting PasarGuard with docker-compose ...'
-        (cd "$PASARGUARD_DIR" && docker-compose restart) && { ok 'PasarGuard restarted.'; return 0; }
+        (cd "$PASARGUARD_DIR" && docker-compose up -d --force-recreate) && { ok 'PasarGuard restarted.'; return 0; }
       fi
       warn 'Automatic restart failed; run this yourself:'
-      say "  cd $PASARGUARD_DIR && docker compose restart"
+      say "  cd $PASARGUARD_DIR && docker compose up -d --force-recreate"
       return 0
     fi
   done
@@ -16831,8 +16868,9 @@ do_install() {
   say ''
   say 'Installing the MajNonDev template on PasarGuard (temporary) ...'
   if [ "$DRY_RUN" = "1" ]; then
-    dry "Would back up the current template ($TEMPLATE_FILE) and the SUBSCRIPTION_PAGE_TEMPLATE value in $ENV_FILE"
+    dry "Would back up the current template ($TEMPLATE_FILE) and the CUSTOM_TEMPLATES_DIRECTORY and SUBSCRIPTION_PAGE_TEMPLATE values in $ENV_FILE"
     dry "Would install the embedded template to $TEMPLATE_FILE"
+    dry "Would set CUSTOM_TEMPLATES_DIRECTORY=\"$CUSTOM_TEMPLATES_VALUE\" in $ENV_FILE"
     dry "Would set SUBSCRIPTION_PAGE_TEMPLATE=\"$TEMPLATE_VALUE\" in $ENV_FILE"
     restart_panel
     return 0
@@ -16859,6 +16897,13 @@ do_install() {
       ok "Previous SUBSCRIPTION_PAGE_TEMPLATE value saved: $(get_env_value SUBSCRIPTION_PAGE_TEMPLATE)"
     else
       rm -f "$BACKUP_DIR/prev-env-line.txt" "$BACKUP_DIR/prev-env.exists"
+    fi
+    if [ -f "$ENV_FILE" ] && grep -q '^CUSTOM_TEMPLATES_DIRECTORY=' "$ENV_FILE"; then
+      grep '^CUSTOM_TEMPLATES_DIRECTORY=' "$ENV_FILE" | tail -n 1 > "$BACKUP_DIR/prev-custom-env-line.txt"
+      : > "$BACKUP_DIR/prev-custom-env.exists"
+      ok "Previous CUSTOM_TEMPLATES_DIRECTORY value saved: $(get_env_value CUSTOM_TEMPLATES_DIRECTORY)"
+    else
+      rm -f "$BACKUP_DIR/prev-custom-env-line.txt" "$BACKUP_DIR/prev-custom-env.exists"
     fi
     : > "$BACKUP_DIR/installed.flag"
   else
@@ -16889,6 +16934,8 @@ do_install() {
   mv "$tmp" "$TEMPLATE_FILE" || { err "Could not install the template to $TEMPLATE_FILE."; return 1; }
   ok "Template installed: $TEMPLATE_FILE"
 
+  set_env_value CUSTOM_TEMPLATES_DIRECTORY "$CUSTOM_TEMPLATES_VALUE" \
+    && ok "Set in $ENV_FILE: CUSTOM_TEMPLATES_DIRECTORY=\"$CUSTOM_TEMPLATES_VALUE\""
   set_env_value SUBSCRIPTION_PAGE_TEMPLATE "$TEMPLATE_VALUE" \
     && ok "Set in $ENV_FILE: SUBSCRIPTION_PAGE_TEMPLATE=\"$TEMPLATE_VALUE\""
   restart_panel
@@ -16902,18 +16949,19 @@ do_restore() {
   say 'Uninstalling the MajNonDev template and restoring the previous one ...'
   if [ "$DRY_RUN" = "1" ]; then
     dry "Would restore the previous template from $BACKUP_DIR (if there was none, $TEMPLATE_FILE would be removed)"
-    dry "Would restore the previous SUBSCRIPTION_PAGE_TEMPLATE value in $ENV_FILE"
+    dry "Would restore the previous CUSTOM_TEMPLATES_DIRECTORY and SUBSCRIPTION_PAGE_TEMPLATE values in $ENV_FILE"
     restart_panel
     return 0
   fi
   if [ ! -f "$BACKUP_DIR/installed.flag" ]; then
     warn 'No MajNonDev install backup found; there is nothing to restore.'
-    printf 'Remove the current template and the SUBSCRIPTION_PAGE_TEMPLATE line so the panel default page returns? [y/N] '
+    printf 'Remove the current template and the CUSTOM_TEMPLATES_DIRECTORY and SUBSCRIPTION_PAGE_TEMPLATE lines so the panel default page returns? [y/N] '
     local ans=''
     read -r ans || ans=''
     case "$ans" in
       y|Y|yes|YES)
         rm -f "$TEMPLATE_FILE"
+        remove_env_key CUSTOM_TEMPLATES_DIRECTORY
         remove_env_key SUBSCRIPTION_PAGE_TEMPLATE
         ok 'Template removed; the page is back to the panel default.'
         restart_panel
@@ -16941,9 +16989,21 @@ do_restore() {
     remove_env_key SUBSCRIPTION_PAGE_TEMPLATE
     ok 'SUBSCRIPTION_PAGE_TEMPLATE line removed from .env (it was not set before).'
   fi
+  if [ -f "$BACKUP_DIR/prev-custom-env.exists" ] && [ -f "$BACKUP_DIR/prev-custom-env-line.txt" ]; then
+    local custom_line custom_value
+    custom_line="$(cat "$BACKUP_DIR/prev-custom-env-line.txt")"
+    custom_value="${custom_line#*=}"
+    custom_value="$(printf '%s' "$custom_value" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
+    set_env_value CUSTOM_TEMPLATES_DIRECTORY "$custom_value"
+    ok "Previous value restored: CUSTOM_TEMPLATES_DIRECTORY=\"$custom_value\""
+  else
+    remove_env_key CUSTOM_TEMPLATES_DIRECTORY
+    ok 'CUSTOM_TEMPLATES_DIRECTORY line removed from .env (it was not set before).'
+  fi
   rm -f "$BACKUP_DIR/installed.flag" "$BACKUP_DIR/prev-index.html" \
         "$BACKUP_DIR/prev-template.exists" "$BACKUP_DIR/prev-env-line.txt" \
-        "$BACKUP_DIR/prev-env.exists"
+        "$BACKUP_DIR/prev-env.exists" "$BACKUP_DIR/prev-custom-env-line.txt" \
+        "$BACKUP_DIR/prev-custom-env.exists"
   restart_panel
   say ''
   ok 'Done! The previous state has been restored.'
@@ -17017,6 +17077,7 @@ do_profile() {
     err 'Invalid path.'; return 1
   fi
   if [ "$DRY_RUN" = "1" ]; then
+    dry "Would set CUSTOM_TEMPLATES_DIRECTORY=\"$CUSTOM_TEMPLATES_VALUE\" in $ENV_FILE"
     dry "Would set SUBSCRIPTION_PAGE_TEMPLATE=\"$path\" in $ENV_FILE"
     restart_panel
     return 0
@@ -17033,6 +17094,8 @@ do_profile() {
       *) say 'Cancelled; nothing was changed.'; return 0 ;;
     esac
   fi
+  set_env_value CUSTOM_TEMPLATES_DIRECTORY "$CUSTOM_TEMPLATES_VALUE" \
+    && ok "Set: CUSTOM_TEMPLATES_DIRECTORY=\"$CUSTOM_TEMPLATES_VALUE\""
   set_env_value SUBSCRIPTION_PAGE_TEMPLATE "$path" \
     && ok "Set: SUBSCRIPTION_PAGE_TEMPLATE=\"$path\""
   restart_panel
