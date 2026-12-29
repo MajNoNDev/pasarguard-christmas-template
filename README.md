@@ -1,0 +1,137 @@
+# MajNonDev — PasarGuard Subscription Page Template
+
+[English](README.md) | [فارسی](README.fa.md)
+
+A Christmas-themed subscription page template for [PasarGuard](https://github.com/PasarGuard/panel), with dark/light mode and Persian/English language support.
+
+[![Preview](https://img.shields.io/badge/Preview-View_Screenshot-e63950?style=for-the-badge)](preview.png)
+
+## Preview
+
+[![Preview](preview.png)](preview.png)
+
+<p align="center">
+  <img src="preview-mobile.png" alt="Mobile preview" width="300">
+</p>
+
+The installer is a single self-contained script: the full template is embedded inside `install.sh`, so no extra downloads are needed during installation.
+
+## One-line install
+
+Run this on your PasarGuard server as root:
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/MajNoNDev/pasarguard-christmas-template/main/install.sh)
+```
+
+Or download and run it manually:
+
+```bash
+curl -LO https://raw.githubusercontent.com/MajNoNDev/pasarguard-christmas-template/main/install.sh
+sudo bash install.sh
+```
+
+## Menu
+
+```text
+1 - Temporary Install
+2 - Uninstall & Restore Previous
+3 - Set Profile Page Link or Path
+4 - Set Logo Image (Link or File Path)
+0 - Exit
+-------------MajNoNDev-------------
+```
+
+### 1 - Temporary Install
+
+Backs up your current subscription template and the current `SUBSCRIPTION_PAGE_TEMPLATE` value from `.env` (only on the first run, so re-installing never overwrites the original backup), installs the MajNonDev template, points `SUBSCRIPTION_PAGE_TEMPLATE` at it, and restarts PasarGuard. A saved profile link (option 3) and logo image (option 4) are re-applied automatically on every install.
+
+### 2 - Uninstall & Restore Previous
+
+Restores the backed-up template and `.env` value exactly as they were before the first install. If there was no previous template, the MajNonDev template is removed and the panel default page returns. PasarGuard is restarted afterwards.
+
+### 3 - Set Profile Page Link or Path
+
+- Enter a profile page link such as `https://sub.example.com` to show subscription links with that domain.
+- Or enter a template path such as `subscription/index.html` to set `SUBSCRIPTION_PAGE_TEMPLATE` in `.env` to that path.
+
+### 4 - Set Logo Image (Link or File Path)
+
+Changes the shield logo next to the brand title at the top of the page. Enter either:
+
+- A **direct image link**, used as-is:
+
+  ```text
+  https://example.com/logo.png
+  ```
+
+- Or a **path to an image file on the server** (PNG, JPG, JPEG, WebP, GIF, SVG or ICO, max 5 MB). The file is embedded into the template, so it keeps working even if the original file is deleted:
+
+  ```text
+  /root/logo.png
+  ```
+
+- Or type `default` to restore the default shield logo.
+
+The chosen logo is saved and re-applied automatically whenever you install or update the template with option 1.
+
+### 0 - Exit
+
+Closes the installer without making any changes.
+
+## Command-line usage
+
+```bash
+sudo bash install.sh              # Interactive menu
+sudo bash install.sh install      # Temporary Install
+sudo bash install.sh restore      # Uninstall & Restore Previous
+sudo bash install.sh profile      # Set Profile Page Link or Path
+sudo bash install.sh logo         # Set Logo Image (Link or File Path)
+sudo bash install.sh logo https://example.com/logo.png   # Set logo from a direct link
+sudo bash install.sh logo /root/logo.png                 # Set logo from a local file
+sudo bash install.sh logo default                        # Restore the default shield logo
+bash install.sh --dry-run         # Preview only - change nothing
+bash install.sh --help            # Show usage help
+```
+
+## Optional environment variables
+
+| Variable | Default |
+| --- | --- |
+| `PASARGUARD_DIR` | `/opt/pasarguard` |
+| `TEMPLATE_DIR` | `/var/lib/pasarguard/templates/subscription` |
+| `ENV_FILE` | `$PASARGUARD_DIR/.env` |
+| `BACKUP_DIR` | `/var/lib/pasarguard/.majnondev-backup` |
+| `MAJNONDEV_DRY_RUN=1` | Same as `--dry-run` |
+| `MAJNONDEV_NO_RESTART=1` | Skip the automatic panel restart |
+| `NO_COLOR=1` | Disable colored output |
+
+Example with a custom panel location:
+
+```bash
+PASARGUARD_DIR=/path/to/pasarguard sudo -E bash install.sh
+```
+
+## Features
+
+- Dark and light mode with a theme toggle (Christmas decorations in both)
+- Persian (Vazirmatn font) and English (Outfit font) language toggle
+- Custom brand logo from a direct image link or a local image file (menu option 4)
+- Christmas decorations with transparent-background graphics and snowfall
+- User status, traffic usage, remaining volume and expiry countdown
+- Subscription link with copy button and QR code
+- Config list with country flags, per-config copy and QR code, plus copy-all
+- App download links per platform (Android, iOS, Windows, macOS, Linux, Apple TV, Android TV) with add-subscription buttons
+- Announcement popup and support link from the panel settings
+- Account details: last online, account creation date, admin username and traffic reset strategy
+
+## Requirements
+
+- A PasarGuard panel installation
+- Root access on the server (`sudo`)
+- `bash` and `base64` (pre-installed on most Linux distributions)
+- `python3` or `perl` (only for applying a custom profile link or logo image)
+
+---
+
+-------------MajNoNDev-------------
