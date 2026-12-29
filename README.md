@@ -37,17 +37,20 @@ sudo bash install.sh
 1 - Temporary Install
 2 - Uninstall & Restore Previous
 3 - Set Logo Image (Link or File Path)
+4 - Set Branding (Name, Subtitle, Color)
 0 - Exit
 -------------MajNoNDev-------------
 ```
 
 ### 1 - Temporary Install
 
-Backs up your current subscription template and the current `SUBSCRIPTION_PAGE_TEMPLATE` value from `.env` (only on the first run, so re-installing never overwrites the original backup), installs the MajNonDev template, points `SUBSCRIPTION_PAGE_TEMPLATE` at it, and restarts PasarGuard. A saved logo image (option 3) is re-applied automatically on every install.
+If you already have a custom templates folder (`CUSTOM_TEMPLATES_DIRECTORY`) and/or a custom subscription template path (`SUBSCRIPTION_PAGE_TEMPLATE`) in `.env`, the installer keeps both exactly as they are and installs inside your custom folder at your custom path; it only fills in a default for a setting that is missing. Before changing anything it snapshots your exact `.env` file and your exact current template file (only on the first run, so re-installing never overwrites the original backup), verifies the installed file and `.env` values afterwards, and automatically rolls back to exactly how things were if anything fails. PasarGuard is then restarted (`pasarguard restart`, or docker compose as a fallback). A saved logo image (option 3) and branding (option 4) are re-applied automatically on every install.
+
+Note: if an admin has their own subscription template (`sub_template`) set in the panel, or `disable_sub_template` is on for them, this template will not apply to that admin's users.
 
 ### 2 - Uninstall & Restore Previous
 
-Restores the backed-up template and `.env` value exactly as they were before the first install. If there was no previous template, the MajNonDev template is removed and the panel default page returns. PasarGuard is restarted afterwards.
+Restores exactly what you had before the first install: your previous template file (custom or otherwise) is put back byte-for-byte and your `.env` is restored byte-for-byte, including your custom `CUSTOM_TEMPLATES_DIRECTORY` and `SUBSCRIPTION_PAGE_TEMPLATE` values. If there was no previous template file, the MajNonDev template is removed and the panel default page returns. If no MajNonDev backup exists, option 2 changes nothing. PasarGuard is restarted afterwards.
 
 ### 3 - Set Logo Image (Link or File Path)
 
@@ -109,7 +112,7 @@ PASARGUARD_DIR=/path/to/pasarguard sudo -E bash install.sh
 
 - Dark and light mode with a theme toggle (Christmas decorations in both)
 - Persian (Vazirmatn font) and English (Outfit font) language toggle
-- Custom brand logo from a direct image link or a local image file (menu option 4)
+- Custom brand logo from a direct image link or a local image file (menu option 3), plus branding name/subtitle/color (menu option 4)
 - Christmas decorations with transparent-background graphics and snowfall
 - User status, traffic usage, remaining volume and expiry countdown
 - Subscription link with copy button and QR code

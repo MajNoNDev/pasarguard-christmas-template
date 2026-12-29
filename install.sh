@@ -5,11 +5,16 @@ DRY_RUN="${MAJNONDEV_DRY_RUN:-0}"
 NO_RESTART="${MAJNONDEV_NO_RESTART:-0}"
 PASARGUARD_DIR="${PASARGUARD_DIR:-/opt/pasarguard}"
 ENV_FILE="${ENV_FILE:-$PASARGUARD_DIR/.env}"
+TEMPLATE_DIR_EXPLICIT=0
+[ -n "${TEMPLATE_DIR:-}" ] && TEMPLATE_DIR_EXPLICIT=1
 TEMPLATE_DIR="${TEMPLATE_DIR:-/var/lib/pasarguard/templates/subscription}"
 TEMPLATE_FILE="$TEMPLATE_DIR/index.html"
 TEMPLATE_VALUE="subscription/index.html"
-CUSTOM_TEMPLATES_VALUE="/var/lib/pasarguard/templates/"
+DEFAULT_TEMPLATES_ROOT="${MAJNONDEV_TEMPLATES_ROOT:-/var/lib/pasarguard/templates}"
+CUSTOM_TEMPLATES_VALUE="$DEFAULT_TEMPLATES_ROOT/"
 BACKUP_DIR="${BACKUP_DIR:-/var/lib/pasarguard/.majnondev-backup}"
+ORIGINAL_DIR="$BACKUP_DIR/original"
+LOCK_HELD=0
 LOGO_FILE="$BACKUP_DIR/logo-image.txt"
 BRAND_NAME_FILE="$BACKUP_DIR/brand-name.txt"
 BRAND_SUBTITLE_FA_FILE="$BACKUP_DIR/brand-subtitle-fa.txt"
@@ -98,19 +103,20 @@ menu() {
 
 get_env_value() {
   [ -f "$ENV_FILE" ] || return 0
-  grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- \
-    | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+  grep -E "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- \
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/\r$//' \
+          -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
 }
 
 set_env_value() {
   local key="$1" value="$2" tmp
   if [ "$DRY_RUN" = "1" ]; then dry "Would set $key=\"$value\" in $ENV_FILE"; return 0; fi
   mkdir -p "$(dirname "$ENV_FILE")" || return 1
-  [ -f "$ENV_FILE" ] || : > "$ENV_FILE"
+  [ -f "$ENV_FILE" ] || : > "$ENV_FILE" || return 1
   tmp="$(mktemp)" || return 1
   awk -v key="$key" -v val="$value" '
     BEGIN { done = 0 }
-    $0 ~ "^" key "=" { if (!done) { print key "=\"" val "\""; done = 1 } next }
+    $0 ~ "^[ \t]*(export[ \t]+)?" key "[ \t]*=" { if (!done) { print key "=\"" val "\""; done = 1 } next }
     { print }
     END { if (!done) print key "=\"" val "\"" }
   ' "$ENV_FILE" > "$tmp" && cat "$tmp" > "$ENV_FILE"
@@ -124,15 +130,229 @@ remove_env_key() {
   if [ "$DRY_RUN" = "1" ]; then dry "Would remove the $key line from $ENV_FILE"; return 0; fi
   [ -f "$ENV_FILE" ] || return 0
   tmp="$(mktemp)" || return 1
-  awk -v key="$key" '$0 !~ "^" key "="' "$ENV_FILE" > "$tmp" && cat "$tmp" > "$ENV_FILE"
+  awk -v key="$key" '$0 !~ "^[ \t]*(export[ \t]+)?" key "[ \t]*="' "$ENV_FILE" > "$tmp" && cat "$tmp" > "$ENV_FILE"
   local rc=$?
   rm -f "$tmp"
   return $rc
 }
 
+b64_of() { printf '%s' "$1" | base64 | tr -d '\n'; }
+unb64() { printf '%s' "$1" | base64 -d 2>/dev/null; }
+
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1 && [ -f "$1" ]; then
+    sha256sum "$1" 2>/dev/null | awk '{print $1}'
+  fi
+}
+
+acquire_lock() {
+  mkdir -p "$BACKUP_DIR" || return 1
+  exec 9>"$BACKUP_DIR/.lock" || return 1
+  if command -v flock >/dev/null 2>&1; then
+    flock 9 || { exec 9>&-; return 1; }
+  fi
+  LOCK_HELD=1
+}
+
+release_lock() {
+  if [ "$LOCK_HELD" = "1" ]; then
+    if command -v flock >/dev/null 2>&1; then flock -u 9 2>/dev/null; fi
+    exec 9>&-
+    LOCK_HELD=0
+  fi
+}
+
+resolve_install_target() {
+  EXISTING_CUSTOM="$(get_env_value CUSTOM_TEMPLATES_DIRECTORY)"
+  EXISTING_SUB="$(get_env_value SUBSCRIPTION_PAGE_TEMPLATE)"
+  NEED_SET_CUSTOM=0
+  NEED_SET_SUB=0
+  local root rel
+  if [ -n "$EXISTING_CUSTOM" ]; then
+    RESOLVED_CUSTOM_VALUE="$EXISTING_CUSTOM"
+    root="$EXISTING_CUSTOM"
+  else
+    RESOLVED_CUSTOM_VALUE="$CUSTOM_TEMPLATES_VALUE"
+    root="$DEFAULT_TEMPLATES_ROOT"
+    NEED_SET_CUSTOM=1
+  fi
+  if [ -n "$EXISTING_SUB" ]; then
+    RESOLVED_SUB_VALUE="$EXISTING_SUB"
+    rel="$EXISTING_SUB"
+  else
+    RESOLVED_SUB_VALUE="$TEMPLATE_VALUE"
+    rel="$TEMPLATE_VALUE"
+    NEED_SET_SUB=1
+  fi
+  case "$root" in
+    /*) ;;
+    *) root="$PASARGUARD_DIR/$root" ;;
+  esac
+  root="${root%/}"
+  rel="${rel#./}"
+  if [ "$TEMPLATE_DIR_EXPLICIT" = "1" ]; then
+    RESOLVED_TARGET_FILE="$TEMPLATE_DIR/index.html"
+  elif [ "${rel#/}" != "$rel" ]; then
+    RESOLVED_TARGET_FILE="$rel"
+  else
+    RESOLVED_TARGET_FILE="$root/$rel"
+  fi
+  RESOLVED_TARGET_FILE="$(printf '%s' "$RESOLVED_TARGET_FILE" | sed 's|//*|/|g')"
+}
+
+read_manifest() {
+  M_TARGET=''; M_ENV_FILE=''; M_ENV_EXISTED=0; M_TEMPLATE_EXISTED=0
+  M_PARENT_EXISTED=0; M_PRUNE_STOP=''; M_CUSTOM_VALUE=''; M_SUB_VALUE=''
+  M_ENV_SHA=''; M_TEMPLATE_SHA=''
+  local k v
+  [ -f "$1/manifest" ] || return 1
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    case "$k" in
+      target_b64) M_TARGET="$(unb64 "$v")" ;;
+      env_file_b64) M_ENV_FILE="$(unb64 "$v")" ;;
+      env_existed) M_ENV_EXISTED="$v" ;;
+      template_existed) M_TEMPLATE_EXISTED="$v" ;;
+      parent_existed) M_PARENT_EXISTED="$v" ;;
+      prune_stop_b64) M_PRUNE_STOP="$(unb64 "$v")" ;;
+      custom_value_b64) M_CUSTOM_VALUE="$(unb64 "$v")" ;;
+      sub_value_b64) M_SUB_VALUE="$(unb64 "$v")" ;;
+      env_sha256) M_ENV_SHA="$v" ;;
+      template_sha256) M_TEMPLATE_SHA="$v" ;;
+    esac
+  done < "$1/manifest"
+  [ -n "$M_TARGET" ] && [ -n "$M_ENV_FILE" ]
+}
+
+snapshot_state_to_dir() {
+  local dir="$1" target="$2" custom_value="$3" sub_value="$4"
+  local env_existed=0 template_existed=0 parent parent_existed=0 prune_stop
+  if [ -d "$target" ] && [ ! -L "$target" ]; then
+    err "Template path is a folder, not a file: $target"
+    return 1
+  fi
+  if [ -d "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
+    err ".env path is a folder, not a file: $ENV_FILE"
+    return 1
+  fi
+  mkdir -p "$dir" || return 1
+  if [ -e "$ENV_FILE" ] || [ -L "$ENV_FILE" ]; then
+    env_existed=1
+    cp -aL "$ENV_FILE" "$dir/env.snapshot" || return 1
+  fi
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    template_existed=1
+    cp -a "$target" "$dir/template.snapshot" || return 1
+  fi
+  parent="$(dirname "$target")"
+  prune_stop="$parent"
+  if [ -d "$parent" ]; then
+    parent_existed=1
+  else
+    while [ ! -d "$prune_stop" ] && [ "$prune_stop" != "/" ] && [ "$prune_stop" != "." ]; do
+      prune_stop="$(dirname "$prune_stop")"
+    done
+  fi
+  {
+    printf 'version=2\n'
+    printf 'target_b64=%s\n' "$(b64_of "$target")"
+    printf 'env_file_b64=%s\n' "$(b64_of "$ENV_FILE")"
+    printf 'env_existed=%s\n' "$env_existed"
+    printf 'template_existed=%s\n' "$template_existed"
+    printf 'parent_existed=%s\n' "$parent_existed"
+    printf 'prune_stop_b64=%s\n' "$(b64_of "$prune_stop")"
+    printf 'custom_value_b64=%s\n' "$(b64_of "$custom_value")"
+    printf 'sub_value_b64=%s\n' "$(b64_of "$sub_value")"
+    printf 'env_sha256=%s\n' "$(file_sha256 "$dir/env.snapshot")"
+    printf 'template_sha256=%s\n' "$(file_sha256 "$dir/template.snapshot")"
+  } > "$dir/manifest" || return 1
+}
+
+snapshot_original() {
+  [ -f "$ORIGINAL_DIR/manifest" ] && return 0
+  local tmpdir="$BACKUP_DIR/.original.tmp.$$"
+  rm -rf "$tmpdir"
+  mkdir -p "$tmpdir" || return 1
+  if ! snapshot_state_to_dir "$tmpdir" "$1" "$2" "$3"; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  if [ -f "$ORIGINAL_DIR/manifest" ]; then
+    rm -rf "$tmpdir"
+    return 0
+  fi
+  rm -rf "$ORIGINAL_DIR"
+  mv "$tmpdir" "$ORIGINAL_DIR"
+}
+
+restore_state_from_dir() {
+  local dir="$1" fail=0 d
+  read_manifest "$dir" || return 1
+  if [ "$M_TEMPLATE_EXISTED" = "1" ]; then
+    mkdir -p "$(dirname "$M_TARGET")" || fail=1
+    if [ "$fail" = "0" ]; then
+      rm -f "$M_TARGET" && cp -a "$dir/template.snapshot" "$M_TARGET" || fail=1
+    fi
+  else
+    rm -f "$M_TARGET" || fail=1
+    if [ "$M_PARENT_EXISTED" != "1" ]; then
+      d="$(dirname "$M_TARGET")"
+      while [ "$d" != "$M_PRUNE_STOP" ] && [ "$d" != "/" ] && [ "$d" != "." ] && [ -n "$d" ]; do
+        rmdir "$d" 2>/dev/null || break
+        d="$(dirname "$d")"
+      done
+    fi
+  fi
+  if [ "$M_ENV_EXISTED" = "1" ]; then
+    mkdir -p "$(dirname "$M_ENV_FILE")" || fail=1
+    if [ -e "$M_ENV_FILE" ] || [ -L "$M_ENV_FILE" ]; then
+      cat "$dir/env.snapshot" > "$M_ENV_FILE" || fail=1
+    else
+      cp -a "$dir/env.snapshot" "$M_ENV_FILE" || fail=1
+    fi
+  else
+    rm -f "$M_ENV_FILE" || fail=1
+  fi
+  if [ "$M_TEMPLATE_EXISTED" = "1" ]; then
+    cmp -s "$dir/template.snapshot" "$M_TARGET" || fail=1
+  else
+    if [ -e "$M_TARGET" ] || [ -L "$M_TARGET" ]; then fail=1; fi
+  fi
+  if [ "$M_ENV_EXISTED" = "1" ]; then
+    cmp -s "$dir/env.snapshot" "$M_ENV_FILE" || fail=1
+  else
+    if [ -e "$M_ENV_FILE" ] || [ -L "$M_ENV_FILE" ]; then fail=1; fi
+  fi
+  return $fail
+}
+
+installed_template_file() {
+  if [ -f "$ORIGINAL_DIR/manifest" ] && read_manifest "$ORIGINAL_DIR"; then
+    printf '%s' "$M_TARGET"
+    return 0
+  fi
+  if [ -f "$BACKUP_DIR/installed.flag" ]; then
+    printf '%s' "$TEMPLATE_FILE"
+    return 0
+  fi
+  resolve_install_target
+  printf '%s' "$RESOLVED_TARGET_FILE"
+}
+
+warn_admin_override() {
+  if [ -f "$ENV_FILE" ] && grep -qiE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*(SUB_TEMPLATE|DISABLE_SUB)[A-Z0-9_]*[[:space:]]*=' "$ENV_FILE" 2>/dev/null; then
+    warn 'A sub_template / disable_sub_template setting was found in .env; it may override this template.'
+  fi
+  warn 'Note: if an admin has their own subscription template (sub_template) set in the panel, or disable_sub_template is on for them, this template will not apply to that admin'\''s users. Check the admin settings in the panel if the page does not change.'
+}
+
 restart_panel() {
   if [ "$DRY_RUN" = "1" ]; then dry 'Would restart PasarGuard'; return 0; fi
   if [ "$NO_RESTART" = "1" ]; then warn 'Restart skipped (MAJNONDEV_NO_RESTART=1); restart the panel yourself.'; return 0; fi
+  if command -v pasarguard >/dev/null 2>&1; then
+    say 'Restarting PasarGuard (pasarguard restart) ...'
+    if pasarguard restart; then ok 'PasarGuard restarted.'; return 0; fi
+    warn 'pasarguard restart failed; trying docker compose ...'
+  fi
   local f
   for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
     if [ -f "$PASARGUARD_DIR/$f" ]; then
@@ -17277,149 +17497,340 @@ bmRlcigpOwpmZXRjaFBhbmVsSGVhZGVycygpOwo8L3NjcmlwdD4KPC9ib2R5Pgo8L2h0bWw+Cg==
 __MAJNONDEV_TEMPLATE_B64__
 }
 
-do_install() {
+do_install_locked() {
   say ''
   say 'Installing the MajNonDev template on PasarGuard (temporary) ...'
+  resolve_install_target
+  local legacy=0 target custom_value sub_value need_custom need_sub
+  if [ ! -f "$ORIGINAL_DIR/manifest" ] && [ -f "$BACKUP_DIR/installed.flag" ]; then
+    legacy=1
+  fi
+  if [ "$legacy" = "1" ]; then
+    target="$TEMPLATE_FILE"
+    custom_value="$CUSTOM_TEMPLATES_VALUE"
+    sub_value="$TEMPLATE_VALUE"
+    need_custom=0; need_sub=0
+    [ "$EXISTING_CUSTOM" != "$custom_value" ] && need_custom=1
+    [ "$EXISTING_SUB" != "$sub_value" ] && need_sub=1
+  elif [ -f "$ORIGINAL_DIR/manifest" ]; then
+    if ! read_manifest "$ORIGINAL_DIR"; then
+      err "Saved backup is unreadable: $ORIGINAL_DIR/manifest"
+      err 'Nothing was changed.'
+      return 1
+    fi
+    target="$M_TARGET"
+    custom_value="$M_CUSTOM_VALUE"
+    sub_value="$M_SUB_VALUE"
+    need_custom=0; need_sub=0
+    [ "$EXISTING_CUSTOM" != "$custom_value" ] && need_custom=1
+    [ "$EXISTING_SUB" != "$sub_value" ] && need_sub=1
+  else
+    target="$RESOLVED_TARGET_FILE"
+    custom_value="$RESOLVED_CUSTOM_VALUE"
+    sub_value="$RESOLVED_SUB_VALUE"
+    need_custom="$NEED_SET_CUSTOM"
+    need_sub="$NEED_SET_SUB"
+  fi
+
   if [ "$DRY_RUN" = "1" ]; then
-    dry "Would back up the current template ($TEMPLATE_FILE) and the CUSTOM_TEMPLATES_DIRECTORY and SUBSCRIPTION_PAGE_TEMPLATE values in $ENV_FILE"
-    dry "Would install the embedded template to $TEMPLATE_FILE"
-    dry "Would set CUSTOM_TEMPLATES_DIRECTORY=\"$CUSTOM_TEMPLATES_VALUE\" in $ENV_FILE"
-    dry "Would set SUBSCRIPTION_PAGE_TEMPLATE=\"$TEMPLATE_VALUE\" in $ENV_FILE"
+    if [ "$legacy" = "1" ]; then
+      dry "Existing MajNonDev install found; its original backup in $BACKUP_DIR would stay untouched"
+    elif [ -f "$ORIGINAL_DIR/manifest" ]; then
+      dry "Existing MajNonDev install found; the original backup in $ORIGINAL_DIR would stay untouched"
+    else
+      dry "Would snapshot the exact current .env ($ENV_FILE) and current template file ($target, if any) into $ORIGINAL_DIR before changing anything"
+    fi
+    dry "Would install the embedded template to $target"
+    if [ "$need_custom" = "1" ]; then
+      dry "Would set CUSTOM_TEMPLATES_DIRECTORY=\"$custom_value\" in $ENV_FILE"
+    else
+      dry "Would keep the existing CUSTOM_TEMPLATES_DIRECTORY=\"$custom_value\" unchanged"
+    fi
+    if [ "$need_sub" = "1" ]; then
+      dry "Would set SUBSCRIPTION_PAGE_TEMPLATE=\"$sub_value\" in $ENV_FILE"
+    else
+      dry "Would keep the existing SUBSCRIPTION_PAGE_TEMPLATE=\"$sub_value\" unchanged"
+    fi
+    warn_admin_override
     restart_panel
     return 0
   fi
+
   if [ ! -d "$PASARGUARD_DIR" ]; then
     err "PasarGuard folder not found: $PASARGUARD_DIR"
     say 'If your panel is installed somewhere else, run it like this:'
     say '  PASARGUARD_DIR=/path/to/pasarguard bash install.sh'
     return 1
   fi
-  mkdir -p "$TEMPLATE_DIR" "$BACKUP_DIR" || { err 'Could not create the folders.'; return 1; }
-
-  if [ ! -f "$BACKUP_DIR/installed.flag" ]; then
-    if [ -f "$TEMPLATE_FILE" ]; then
-      cp -a "$TEMPLATE_FILE" "$BACKUP_DIR/prev-index.html" && : > "$BACKUP_DIR/prev-template.exists"
-      ok "Previous template backed up: $BACKUP_DIR/prev-index.html"
-    else
-      rm -f "$BACKUP_DIR/prev-index.html" "$BACKUP_DIR/prev-template.exists"
-      say 'There was no previous template; on uninstall the page returns to the panel default.'
-    fi
-    if [ -f "$ENV_FILE" ] && grep -q '^SUBSCRIPTION_PAGE_TEMPLATE=' "$ENV_FILE"; then
-      grep '^SUBSCRIPTION_PAGE_TEMPLATE=' "$ENV_FILE" | tail -n 1 > "$BACKUP_DIR/prev-env-line.txt"
-      : > "$BACKUP_DIR/prev-env.exists"
-      ok "Previous SUBSCRIPTION_PAGE_TEMPLATE value saved: $(get_env_value SUBSCRIPTION_PAGE_TEMPLATE)"
-    else
-      rm -f "$BACKUP_DIR/prev-env-line.txt" "$BACKUP_DIR/prev-env.exists"
-    fi
-    if [ -f "$ENV_FILE" ] && grep -q '^CUSTOM_TEMPLATES_DIRECTORY=' "$ENV_FILE"; then
-      grep '^CUSTOM_TEMPLATES_DIRECTORY=' "$ENV_FILE" | tail -n 1 > "$BACKUP_DIR/prev-custom-env-line.txt"
-      : > "$BACKUP_DIR/prev-custom-env.exists"
-      ok "Previous CUSTOM_TEMPLATES_DIRECTORY value saved: $(get_env_value CUSTOM_TEMPLATES_DIRECTORY)"
-    else
-      rm -f "$BACKUP_DIR/prev-custom-env-line.txt" "$BACKUP_DIR/prev-custom-env.exists"
-    fi
-    : > "$BACKUP_DIR/installed.flag"
-  else
-    say 'Existing MajNonDev install found; the original backup stays untouched and the template will be updated.'
+  if [ -d "$target" ] && [ ! -L "$target" ]; then
+    err "Template path is a folder, not a file: $target"
+    return 1
+  fi
+  mkdir -p "$BACKUP_DIR" || { err 'Could not create the backup folder.'; return 1; }
+  warn_admin_override
+  if [ -n "$EXISTING_CUSTOM" ] && [ "$legacy" != "1" ]; then
+    ok "Keeping your existing CUSTOM_TEMPLATES_DIRECTORY: $EXISTING_CUSTOM"
+  fi
+  if [ -n "$EXISTING_SUB" ] && [ "$legacy" != "1" ]; then
+    ok "Keeping your existing SUBSCRIPTION_PAGE_TEMPLATE: $EXISTING_SUB"
   fi
 
-  local tmp
-  tmp="$(mktemp "$TEMPLATE_DIR/.index.html.XXXXXX")" || { err 'Could not create a temporary file.'; return 1; }
-  if ! decode_template "$tmp"; then
-    rm -f "$tmp"; err 'Could not extract the embedded template.'; return 1
+  local stage staged_sha
+  stage="$(mktemp "$BACKUP_DIR/.stage.XXXXXX")" || { err 'Could not create a temporary file.'; return 1; }
+  if ! decode_template "$stage"; then
+    rm -f "$stage"; err 'Could not extract the embedded template. Nothing was changed.'; return 1
   fi
   if command -v sha256sum >/dev/null 2>&1; then
     local sum
-    sum="$(sha256sum "$tmp" | awk '{print $1}')"
+    sum="$(file_sha256 "$stage")"
     if [ "$sum" != "$TEMPLATE_SHA256" ]; then
-      rm -f "$tmp"; err 'Template checksum mismatch; the script was downloaded incompletely.'; return 1
+      rm -f "$stage"; err 'Template checksum mismatch; the script was downloaded incompletely. Nothing was changed.'; return 1
     fi
   fi
-  chmod 644 "$tmp"
+  chmod 644 "$stage"
   if [ -f "$LOGO_FILE" ]; then
-    apply_logo_image "$tmp" "$(cat "$LOGO_FILE")" "$LOGO_TOKEN" \
+    apply_logo_image "$stage" "$(cat "$LOGO_FILE")" "$LOGO_TOKEN" \
       && ok 'Saved logo image applied.'
   fi
-  apply_saved_branding "$tmp" && ok 'Saved branding applied.'
-  mv "$tmp" "$TEMPLATE_FILE" || { err "Could not install the template to $TEMPLATE_FILE."; return 1; }
-  ok "Template installed: $TEMPLATE_FILE"
+  apply_saved_branding "$stage" && ok 'Saved branding applied.'
+  staged_sha="$(file_sha256 "$stage")"
 
-  set_env_value CUSTOM_TEMPLATES_DIRECTORY "$CUSTOM_TEMPLATES_VALUE" \
-    && ok "Set in $ENV_FILE: CUSTOM_TEMPLATES_DIRECTORY=\"$CUSTOM_TEMPLATES_VALUE\""
-  set_env_value SUBSCRIPTION_PAGE_TEMPLATE "$TEMPLATE_VALUE" \
-    && ok "Set in $ENV_FILE: SUBSCRIPTION_PAGE_TEMPLATE=\"$TEMPLATE_VALUE\""
+  if [ "$legacy" = "1" ]; then
+    say 'Existing MajNonDev install found; the original backup stays untouched and the template will be updated.'
+  elif [ -f "$ORIGINAL_DIR/manifest" ]; then
+    say 'Existing MajNonDev install found; the original backup stays untouched and the template will be updated.'
+  else
+    if ! snapshot_original "$target" "$custom_value" "$sub_value"; then
+      rm -f "$stage"
+      err 'Could not snapshot the current .env and template; nothing was changed.'
+      return 1
+    fi
+    if [ -f "$ORIGINAL_DIR/template.snapshot" ]; then
+      ok "Previous template backed up exactly: $target"
+    else
+      say 'There was no previous template file; on uninstall the page returns to the panel default.'
+    fi
+    ok "Exact .env snapshot saved; option 2 restores it byte-for-byte."
+  fi
+
+  local txn
+  txn="$(mktemp -d "$BACKUP_DIR/.txn.XXXXXX")" || { rm -f "$stage"; err 'Could not create a temporary folder. Nothing was changed.'; return 1; }
+  if ! snapshot_state_to_dir "$txn" "$target" "$custom_value" "$sub_value"; then
+    rm -rf "$txn"; rm -f "$stage"
+    err 'Could not snapshot the current state; nothing was changed.'
+    return 1
+  fi
+
+  local fail=0 tmp=''
+  mkdir -p "$(dirname "$target")" || fail=1
+  if [ "$fail" = "0" ]; then
+    tmp="$(mktemp "$(dirname "$target")/.index.html.XXXXXX")" || fail=1
+  fi
+  if [ "$fail" = "0" ]; then
+    cp "$stage" "$tmp" && chmod 644 "$tmp" && mv "$tmp" "$target" || fail=1
+  fi
+  if [ "$fail" = "0" ] && [ "$need_custom" = "1" ]; then
+    set_env_value CUSTOM_TEMPLATES_DIRECTORY "$custom_value" || fail=1
+  fi
+  if [ "$fail" = "0" ] && [ "$need_sub" = "1" ]; then
+    set_env_value SUBSCRIPTION_PAGE_TEMPLATE "$sub_value" || fail=1
+  fi
+  if [ "$fail" = "0" ]; then
+    if [ -n "$staged_sha" ]; then
+      [ "$(file_sha256 "$target")" = "$staged_sha" ] || fail=1
+    else
+      cmp -s "$stage" "$target" || fail=1
+    fi
+    [ "$(get_env_value CUSTOM_TEMPLATES_DIRECTORY)" = "$custom_value" ] || fail=1
+    [ "$(get_env_value SUBSCRIPTION_PAGE_TEMPLATE)" = "$sub_value" ] || fail=1
+  fi
+
+  if [ "$fail" != "0" ]; then
+    [ -n "$tmp" ] && rm -f "$tmp"
+    err 'Install failed; rolling back to exactly how things were before this run ...'
+    if restore_state_from_dir "$txn"; then
+      ok 'Rollback complete; .env and the template file are back exactly as they were.'
+    else
+      err "Rollback could not be verified. The pre-install snapshot is kept at: $txn"
+      rm -f "$stage"
+      return 1
+    fi
+    rm -rf "$txn"
+    rm -f "$stage"
+    return 1
+  fi
+
+  rm -rf "$txn"
+  rm -f "$stage"
+  : > "$BACKUP_DIR/installed.flag"
+  ok "Template installed: $target"
+  if [ "$need_custom" = "1" ]; then
+    ok "Set in $ENV_FILE: CUSTOM_TEMPLATES_DIRECTORY=\"$custom_value\""
+  fi
+  if [ "$need_sub" = "1" ]; then
+    ok "Set in $ENV_FILE: SUBSCRIPTION_PAGE_TEMPLATE=\"$sub_value\""
+  fi
   restart_panel
   say ''
   ok 'Done! Open a user subscription page and check it.'
-  say 'To go back to the previous template, choose option 2.'
+  say 'To go back to exactly your previous template (custom or panel default), choose option 2.'
+}
+
+do_install() {
+  if [ "$DRY_RUN" = "1" ]; then do_install_locked; return $?; fi
+  acquire_lock || { err 'Could not lock the backup folder; nothing was changed.'; return 1; }
+  do_install_locked
+  local rc=$?
+  release_lock
+  return $rc
+}
+
+restore_legacy_env_key() {
+  local key="$1" line_file="$2" exists_file="$3" tmp
+  if [ -f "$exists_file" ] && [ -f "$line_file" ]; then
+    tmp="$(mktemp)" || return 1
+    [ -f "$ENV_FILE" ] || : > "$ENV_FILE" || { rm -f "$tmp"; return 1; }
+    awk -v key="$key" -v linefile="$line_file" '
+      BEGIN { done = 0; if ((getline line < linefile) <= 0) line = "" }
+      $0 ~ "^[ \t]*(export[ \t]+)?" key "[ \t]*=" { if (!done) { print line; done = 1 } next }
+      { print }
+      END { if (!done && line != "") print line }
+    ' "$ENV_FILE" > "$tmp" && cat "$tmp" > "$ENV_FILE"
+    local rc=$?
+    rm -f "$tmp"
+    return $rc
+  fi
+  remove_env_key "$key"
+}
+
+do_restore_locked() {
+  say ''
+  say 'Uninstalling the MajNonDev template and restoring the previous one ...'
+  if [ -f "$ORIGINAL_DIR/manifest" ]; then
+    if ! read_manifest "$ORIGINAL_DIR"; then
+      err "Saved backup is unreadable: $ORIGINAL_DIR/manifest"
+      err 'Nothing was changed.'
+      return 1
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+      if [ "$M_TEMPLATE_EXISTED" = "1" ]; then
+        dry "Would restore your previous template file exactly to $M_TARGET"
+      else
+        dry "Would remove $M_TARGET (there was no previous template file; the panel default page returns)"
+      fi
+      if [ "$M_ENV_EXISTED" = "1" ]; then
+        dry "Would restore $M_ENV_FILE byte-for-byte from the snapshot taken before the first install"
+      else
+        dry "Would remove $M_ENV_FILE (it did not exist before the first install)"
+      fi
+      restart_panel
+      return 0
+    fi
+    if [ "$M_ENV_EXISTED" = "1" ] && [ -n "$M_ENV_SHA" ] \
+       && [ "$(file_sha256 "$ORIGINAL_DIR/env.snapshot")" != "$M_ENV_SHA" ]; then
+      err 'The saved .env snapshot does not match its checksum; nothing was changed.'
+      err "Backup kept at: $ORIGINAL_DIR"
+      return 1
+    fi
+    if [ "$M_TEMPLATE_EXISTED" = "1" ] && [ -n "$M_TEMPLATE_SHA" ] \
+       && [ "$(file_sha256 "$ORIGINAL_DIR/template.snapshot")" != "$M_TEMPLATE_SHA" ]; then
+      err 'The saved template snapshot does not match its checksum; nothing was changed.'
+      err "Backup kept at: $ORIGINAL_DIR"
+      return 1
+    fi
+    local had_template="$M_TEMPLATE_EXISTED" target_path="$M_TARGET" env_path="$M_ENV_FILE" had_env="$M_ENV_EXISTED"
+    if ! restore_state_from_dir "$ORIGINAL_DIR"; then
+      err 'Restore could not be completed or verified; your backup was kept so you can try again.'
+      err "Backup kept at: $ORIGINAL_DIR"
+      return 1
+    fi
+    rm -rf "$ORIGINAL_DIR"
+    rm -f "$BACKUP_DIR/installed.flag" "$BACKUP_DIR/prev-index.html" \
+          "$BACKUP_DIR/prev-template.exists" "$BACKUP_DIR/prev-env-line.txt" \
+          "$BACKUP_DIR/prev-env.exists" "$BACKUP_DIR/prev-custom-env-line.txt" \
+          "$BACKUP_DIR/prev-custom-env.exists"
+    if [ "$had_template" = "1" ]; then
+      ok "Your previous template was restored exactly: $target_path"
+    else
+      ok 'MajNonDev template removed (there was no previous one; the panel default page will show).'
+    fi
+    if [ "$had_env" = "1" ]; then
+      ok ".env restored byte-for-byte: $env_path"
+    else
+      ok ".env removed (it did not exist before the first install): $env_path"
+    fi
+    restart_panel
+    say ''
+    ok 'Done! Exactly your previous state has been restored.'
+    return 0
+  fi
+
+  if [ -f "$BACKUP_DIR/installed.flag" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+      dry "Would restore the previous template from the older backup in $BACKUP_DIR (if there was none, $TEMPLATE_FILE would be removed)"
+      dry "Would restore the previous CUSTOM_TEMPLATES_DIRECTORY and SUBSCRIPTION_PAGE_TEMPLATE lines in $ENV_FILE"
+      restart_panel
+      return 0
+    fi
+    local fail=0
+    mkdir -p "$TEMPLATE_DIR" || fail=1
+    if [ "$fail" = "0" ]; then
+      if [ -f "$BACKUP_DIR/prev-template.exists" ] && [ -f "$BACKUP_DIR/prev-index.html" ]; then
+        rm -f "$TEMPLATE_FILE" && cp -a "$BACKUP_DIR/prev-index.html" "$TEMPLATE_FILE" || fail=1
+        [ "$fail" = "0" ] && cmp -s "$BACKUP_DIR/prev-index.html" "$TEMPLATE_FILE" || fail=1
+      else
+        rm -f "$TEMPLATE_FILE" || fail=1
+      fi
+    fi
+    if [ "$fail" = "0" ]; then
+      restore_legacy_env_key SUBSCRIPTION_PAGE_TEMPLATE \
+        "$BACKUP_DIR/prev-env-line.txt" "$BACKUP_DIR/prev-env.exists" || fail=1
+    fi
+    if [ "$fail" = "0" ]; then
+      restore_legacy_env_key CUSTOM_TEMPLATES_DIRECTORY \
+        "$BACKUP_DIR/prev-custom-env-line.txt" "$BACKUP_DIR/prev-custom-env.exists" || fail=1
+    fi
+    if [ "$fail" != "0" ]; then
+      err 'Restore could not be completed; your backup was kept so you can try again.'
+      err "Backup kept at: $BACKUP_DIR"
+      return 1
+    fi
+    if [ -f "$BACKUP_DIR/prev-template.exists" ]; then
+      ok "Previous template restored: $TEMPLATE_FILE"
+    else
+      ok 'MajNonDev template removed (there was no previous one; the panel default page will show).'
+    fi
+    rm -f "$BACKUP_DIR/installed.flag" "$BACKUP_DIR/prev-index.html" \
+          "$BACKUP_DIR/prev-template.exists" "$BACKUP_DIR/prev-env-line.txt" \
+          "$BACKUP_DIR/prev-env.exists" "$BACKUP_DIR/prev-custom-env-line.txt" \
+          "$BACKUP_DIR/prev-custom-env.exists"
+    restart_panel
+    say ''
+    ok 'Done! The previous state has been restored.'
+    return 0
+  fi
+
+  if [ "$DRY_RUN" = "1" ]; then
+    dry 'No MajNonDev install backup found; would change nothing'
+    return 0
+  fi
+  warn 'No MajNonDev install backup found, so nothing was changed.'
+  say 'Your current template (custom or panel default) and .env were left exactly as they are.'
+  return 0
 }
 
 do_restore() {
-  say ''
-  say 'Uninstalling the MajNonDev template and restoring the previous one ...'
-  if [ "$DRY_RUN" = "1" ]; then
-    dry "Would restore the previous template from $BACKUP_DIR (if there was none, $TEMPLATE_FILE would be removed)"
-    dry "Would restore the previous CUSTOM_TEMPLATES_DIRECTORY and SUBSCRIPTION_PAGE_TEMPLATE values in $ENV_FILE"
-    restart_panel
-    return 0
-  fi
-  if [ ! -f "$BACKUP_DIR/installed.flag" ]; then
-    warn 'No MajNonDev install backup found; there is nothing to restore.'
-    printf 'Remove the current template and the CUSTOM_TEMPLATES_DIRECTORY and SUBSCRIPTION_PAGE_TEMPLATE lines so the panel default page returns? [y/N] '
-    local ans=''
-    read -r ans || ans=''
-    case "$ans" in
-      y|Y|yes|YES)
-        rm -f "$TEMPLATE_FILE"
-        remove_env_key CUSTOM_TEMPLATES_DIRECTORY
-        remove_env_key SUBSCRIPTION_PAGE_TEMPLATE
-        ok 'Template removed; the page is back to the panel default.'
-        restart_panel
-        ;;
-      *) say 'Cancelled; nothing was changed.' ;;
-    esac
-    return 0
-  fi
-  mkdir -p "$TEMPLATE_DIR" || return 1
-  if [ -f "$BACKUP_DIR/prev-template.exists" ] && [ -f "$BACKUP_DIR/prev-index.html" ]; then
-    cp -a "$BACKUP_DIR/prev-index.html" "$TEMPLATE_FILE"
-    ok "Previous template restored: $TEMPLATE_FILE"
-  else
-    rm -f "$TEMPLATE_FILE"
-    ok 'MajNonDev template removed (there was no previous one; the panel default page will show).'
-  fi
-  if [ -f "$BACKUP_DIR/prev-env.exists" ] && [ -f "$BACKUP_DIR/prev-env-line.txt" ]; then
-    local line value
-    line="$(cat "$BACKUP_DIR/prev-env-line.txt")"
-    value="${line#*=}"
-    value="$(printf '%s' "$value" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
-    set_env_value SUBSCRIPTION_PAGE_TEMPLATE "$value"
-    ok "Previous value restored: SUBSCRIPTION_PAGE_TEMPLATE=\"$value\""
-  else
-    remove_env_key SUBSCRIPTION_PAGE_TEMPLATE
-    ok 'SUBSCRIPTION_PAGE_TEMPLATE line removed from .env (it was not set before).'
-  fi
-  if [ -f "$BACKUP_DIR/prev-custom-env.exists" ] && [ -f "$BACKUP_DIR/prev-custom-env-line.txt" ]; then
-    local custom_line custom_value
-    custom_line="$(cat "$BACKUP_DIR/prev-custom-env-line.txt")"
-    custom_value="${custom_line#*=}"
-    custom_value="$(printf '%s' "$custom_value" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
-    set_env_value CUSTOM_TEMPLATES_DIRECTORY "$custom_value"
-    ok "Previous value restored: CUSTOM_TEMPLATES_DIRECTORY=\"$custom_value\""
-  else
-    remove_env_key CUSTOM_TEMPLATES_DIRECTORY
-    ok 'CUSTOM_TEMPLATES_DIRECTORY line removed from .env (it was not set before).'
-  fi
-  rm -f "$BACKUP_DIR/installed.flag" "$BACKUP_DIR/prev-index.html" \
-        "$BACKUP_DIR/prev-template.exists" "$BACKUP_DIR/prev-env-line.txt" \
-        "$BACKUP_DIR/prev-env.exists" "$BACKUP_DIR/prev-custom-env-line.txt" \
-        "$BACKUP_DIR/prev-custom-env.exists"
-  restart_panel
-  say ''
-  ok 'Done! The previous state has been restored.'
+  if [ "$DRY_RUN" = "1" ]; then do_restore_locked; return $?; fi
+  acquire_lock || { err 'Could not lock the backup folder; nothing was changed.'; return 1; }
+  do_restore_locked
+  local rc=$?
+  release_lock
+  return $rc
 }
 
 do_logo() {
+  local tpl
+  tpl="$(installed_template_file)"
   say ''
   say 'Set Logo Image (Link or File Path)'
   say 'This changes the shield logo next to the brand title on the subscription page.'
@@ -17453,12 +17864,12 @@ do_logo() {
   if [ "$input" = "default" ] || [ "$input" = "reset" ]; then
     if [ -z "$current" ]; then say 'The default shield logo is already in use.'; return 0; fi
     if [ "$DRY_RUN" = "1" ]; then
-      dry "Would restore the default shield logo in $TEMPLATE_FILE"
+      dry "Would restore the default shield logo in $tpl"
       restart_panel
       return 0
     fi
-    if [ -f "$TEMPLATE_FILE" ]; then
-      apply_logo_image "$TEMPLATE_FILE" "$LOGO_TOKEN" "$current" \
+    if [ -f "$tpl" ]; then
+      apply_logo_image "$tpl" "$LOGO_TOKEN" "$current" \
         && ok 'Default shield logo restored in the template.' \
         || warn 'Could not update the installed template; run option 1 (Temporary Install) to apply.'
     fi
@@ -17510,7 +17921,7 @@ do_logo() {
         return 1
       fi
       if [ "$DRY_RUN" = "1" ]; then
-        dry "Would embed $path ($size bytes) as the logo in $TEMPLATE_FILE"
+        dry "Would embed $path ($size bytes) as the logo in $tpl"
         restart_panel
         return 0
       fi
@@ -17520,7 +17931,7 @@ do_logo() {
   esac
 
   if [ "$DRY_RUN" = "1" ]; then
-    dry "Would save the logo $kind and apply it to $TEMPLATE_FILE: $input"
+    dry "Would save the logo $kind and apply it to $tpl: $input"
     restart_panel
     return 0
   fi
@@ -17528,8 +17939,8 @@ do_logo() {
   local old_logo="$LOGO_TOKEN"
   [ -n "$current" ] && old_logo="$current"
   printf '%s' "$new_logo" > "$LOGO_FILE"
-  if [ -f "$TEMPLATE_FILE" ]; then
-    if apply_logo_image "$TEMPLATE_FILE" "$new_logo" "$old_logo"; then
+  if [ -f "$tpl" ]; then
+    if apply_logo_image "$tpl" "$new_logo" "$old_logo"; then
       ok "Logo image applied to the template ($kind): $input"
     else
       warn 'Logo saved; run option 1 (Temporary Install) once to apply it.'
@@ -17542,6 +17953,8 @@ do_logo() {
 }
 
 do_branding() {
+  local tpl
+  tpl="$(installed_template_file)"
   say ''
   say 'Set Branding (Name, Subtitle, Color)'
   say 'This changes the brand name, the subtitle under it and the primary'
@@ -17601,7 +18014,7 @@ do_branding() {
     return 0
   fi
   if [ "$DRY_RUN" = "1" ]; then
-    dry "Would save branding (name: ${new_name:-MajNoN}, color: ${new_color:-default}) and apply it to $TEMPLATE_FILE"
+    dry "Would save branding (name: ${new_name:-MajNoN}, color: ${new_color:-default}) and apply it to $tpl"
     restart_panel
     return 0
   fi
@@ -17612,27 +18025,27 @@ do_branding() {
   if [ -n "$new_color" ]; then printf '%s' "$new_color" > "$BRAND_COLOR_FILE"; else rm -f "$BRAND_COLOR_FILE"; fi
   ok 'Branding saved; it will also be reapplied on every reinstall (option 1).'
 
-  if [ -f "$TEMPLATE_FILE" ]; then
+  if [ -f "$tpl" ]; then
     local old_v='' new_v='' applied=0
     if [ "$new_name" != "$cur_name" ]; then
       old_v="$BRAND_NAME_TOKEN"; [ -n "$cur_name" ] && old_v="$(encode_b64 "$cur_name")"
       new_v="$BRAND_NAME_TOKEN"; [ -n "$new_name" ] && new_v="$(encode_b64 "$new_name")"
-      apply_brand_value "$TEMPLATE_FILE" "$BRAND_NAME_TOKEN" "$old_v" "$new_v" || applied=1
+      apply_brand_value "$tpl" "$BRAND_NAME_TOKEN" "$old_v" "$new_v" || applied=1
     fi
     if [ "$new_sub_fa" != "$cur_sub_fa" ]; then
       old_v="$BRAND_SUBTITLE_FA_TOKEN"; [ -n "$cur_sub_fa" ] && old_v="$(encode_b64 "$cur_sub_fa")"
       new_v="$BRAND_SUBTITLE_FA_TOKEN"; [ -n "$new_sub_fa" ] && new_v="$(encode_b64 "$new_sub_fa")"
-      apply_brand_value "$TEMPLATE_FILE" "$BRAND_SUBTITLE_FA_TOKEN" "$old_v" "$new_v" || applied=1
+      apply_brand_value "$tpl" "$BRAND_SUBTITLE_FA_TOKEN" "$old_v" "$new_v" || applied=1
     fi
     if [ "$new_sub_en" != "$cur_sub_en" ]; then
       old_v="$BRAND_SUBTITLE_EN_TOKEN"; [ -n "$cur_sub_en" ] && old_v="$(encode_b64 "$cur_sub_en")"
       new_v="$BRAND_SUBTITLE_EN_TOKEN"; [ -n "$new_sub_en" ] && new_v="$(encode_b64 "$new_sub_en")"
-      apply_brand_value "$TEMPLATE_FILE" "$BRAND_SUBTITLE_EN_TOKEN" "$old_v" "$new_v" || applied=1
+      apply_brand_value "$tpl" "$BRAND_SUBTITLE_EN_TOKEN" "$old_v" "$new_v" || applied=1
     fi
     if [ "$new_color" != "$cur_color" ]; then
       old_v="$BRAND_COLOR_TOKEN"; [ -n "$cur_color" ] && old_v="$cur_color"
       new_v="$BRAND_COLOR_TOKEN"; [ -n "$new_color" ] && new_v="$new_color"
-      apply_brand_value "$TEMPLATE_FILE" "$BRAND_COLOR_TOKEN" "$old_v" "$new_v" || applied=1
+      apply_brand_value "$tpl" "$BRAND_COLOR_TOKEN" "$old_v" "$new_v" || applied=1
     fi
     if [ "$applied" = "0" ]; then
       ok 'Branding applied to the installed template.'
@@ -17658,7 +18071,9 @@ usage() {
   say '  bash install.sh --dry-run    Preview only - change nothing'
   say ''
   say 'Optional variables: PASARGUARD_DIR (default /opt/pasarguard),'
-  say 'TEMPLATE_DIR (default /var/lib/pasarguard/templates/subscription), ENV_FILE, BACKUP_DIR'
+  say 'TEMPLATE_DIR, ENV_FILE, BACKUP_DIR. An existing CUSTOM_TEMPLATES_DIRECTORY'
+  say 'and SUBSCRIPTION_PAGE_TEMPLATE in .env are kept and used as-is; option 2'
+  say 'restores the exact previous .env and template file (custom or default).'
 }
 
 main() {
